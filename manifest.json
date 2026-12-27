@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "voidsteed.copilot-proxy",
   "name": "Copilot Proxy",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Yujun Liu",
   "license": "MIT",
   "description": "Use your GitHub Copilot subscription in Claude Code and Codex CLI. Sign in, watch your quota, and switch either agent to Copilot from the bar.",
@@ -20,13 +20,14 @@
     "defaults": {
       "port": 4141,
       "service": "copilot-proxy-api",
+      "apiKey": "",
       "refreshIntervalSec": 300,
-      "claudeModel": "claude-opus-5",
+      "claudeModel": "claude-sonnet-5.6[1m]",
       "claudeSmallModel": "claude-sonnet-5",
-      "claudeEffort": "default",
+      "claudeEffort": "max",
       "claudeUltracode": false,
-      "codexModel": "gpt-5.5",
-      "codexReasoningEffort": "high",
+      "codexModel": "gpt-6.2-sol",
+      "codexReasoningEffort": "max",
       "hideWhenStopped": false
     },
     "schema": [
@@ -48,6 +49,13 @@
         "description": "Name of the --user unit the widget starts and stops."
       },
       {
+        "key": "apiKey",
+        "type": "string",
+        "label": "Local API key",
+        "defaultValue": "",
+        "description": "Only if the proxy runs with --api-key. Leave empty otherwise; without it the panel cannot read quota or models."
+      },
+      {
         "key": "refreshIntervalSec",
         "type": "integer",
         "label": "Quota refresh (seconds)",
@@ -60,7 +68,7 @@
         "key": "claudeModel",
         "type": "string",
         "label": "Claude Code model",
-        "defaultValue": "claude-opus-5",
+        "defaultValue": "claude-sonnet-5.6[1m]",
         "description": "Written to ANTHROPIC_MODEL. Also selectable from the panel."
       },
       {
@@ -74,7 +82,7 @@
         "key": "claudeEffort",
         "type": "enum",
         "label": "Claude Code effort",
-        "defaultValue": "default",
+        "defaultValue": "max",
         "options": [
           { "value": "default", "label": "Default (unset)" },
           { "value": "low", "label": "Low" },
@@ -83,7 +91,7 @@
           { "value": "xhigh", "label": "Extra high" },
           { "value": "max", "label": "Max" }
         ],
-        "description": "Written as `effort` in ~/.claude/settings.json. Default leaves the key out."
+        "description": "Sets CLAUDE_CODE_EFFORT_LEVEL. Default lets Claude Code choose."
       },
       {
         "key": "claudeUltracode",
@@ -96,14 +104,14 @@
         "key": "codexModel",
         "type": "string",
         "label": "Codex model",
-        "defaultValue": "gpt-5.5",
+        "defaultValue": "gpt-6.2-sol",
         "description": "Written as `model` in ~/.codex/config.toml. Also selectable from the panel."
       },
       {
         "key": "codexReasoningEffort",
         "type": "enum",
         "label": "Codex reasoning effort",
-        "defaultValue": "high",
+        "defaultValue": "max",
         "options": [
           { "value": "minimal", "label": "Minimal" },
           { "value": "low", "label": "Low" },

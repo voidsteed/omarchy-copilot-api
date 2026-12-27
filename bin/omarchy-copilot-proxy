@@ -11,9 +11,21 @@ set -uo pipefail
 
 PORT="${COPILOT_PROXY_PORT:-4141}"
 SERVICE="${COPILOT_PROXY_SERVICE:-copilot-proxy-api}"
-CLAUDE_SETTINGS="$HOME/.claude/settings.json"
-CODEX_CONFIG="$HOME/.codex/config.toml"
-UNIT_DIR="$HOME/.config/systemd/user"
+API_KEY="${COPILOT_PROXY_API_KEY:-}"
+claude_home="${CLAUDE_CONFIG_DIR:-}"
+codex_home="${CODEX_HOME:-}"
+if command -v omarchy-agent-account-home >/dev/null 2>&1; then
+  [[ -n $claude_home ]] || claude_home=$(omarchy-agent-account-home claude 2>/dev/null)
+  [[ -n $codex_home ]] || codex_home=$(omarchy-agent-account-home codex 2>/dev/null)
+fi
+CLAUDE_SETTINGS="${claude_home:-$HOME/.claude}/settings.json"
+CODEX_CONFIG="${codex_home:-$HOME/.codex}/config.toml"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+# Where the proxy keeps the GitHub token it writes at first sign-in. Read only
+# to answer "has this machine ever signed in?", which is the one thing the
+# panel cannot learn from HTTP: an unauthenticated proxy exits before it
+# listens, so there is no server to ask.
+TOKEN_FILE="$HOME/.local/share/copilot-proxy-api/github_token"
 
 die() {
   echo "omarchy-copilot-proxy: $*" >&2
@@ -44,14 +56,16 @@ Commands:
 Options:
   --port <n>          Proxy port (default 4141, or $COPILOT_PROXY_PORT)
   --service <name>    Systemd unit name (default copilot-proxy-api)
+  --api-key <key>     Local API key, if the proxy was started with --api-key
+                      (or $COPILOT_PROXY_API_KEY)
   --model <id>        Model for use-claude / use-codex
   --small-model <id>  Small/fast model for use-claude
-  --effort <low|medium|high|xhigh|max>
-                      Claude Code effort level (omit to leave it unset)
+  --effort <default|low|medium|high|xhigh|max>
+                      Claude Code effort level (default max; use default to let Claude Code choose)
   --ultracode         Enable Claude Code ultracode mode
   --no-ultracode      Disable it again
   --reasoning-effort <minimal|low|medium|high|xhigh|max|ultra>
-                      Reasoning effort for use-codex (default high)
+                      Reasoning effort for use-codex (default max)
 USAGE
 }
 
@@ -70,6 +84,7 @@ while (($#)); do
   case "$1" in
     --port) PORT="${2:?--port needs a value}"; shift 2 ;;
     --service) SERVICE="${2:?--service needs a value}"; shift 2 ;;
+    --api-key) API_KEY="${2:?--api-key needs a value}"; shift 2 ;;
     --model) model="${2:?--model needs a value}"; shift 2 ;;
     --small-model) small_model="${2:?--small-model needs a value}"; shift 2 ;;
     --reasoning-effort) reasoning_effort="${2:?--reasoning-effort needs a value}"; shift 2 ;;
@@ -84,7 +99,7 @@ done
 # ------------------------------------------------------------- validation
 #
 # Everything below arrives from outside this script — the panel passes on
-# whatever the proxy's /status advertised, and the environment is whatever the
+# whatever the proxy's /models advertised, and the environment is whatever the
 # user's shell holds. All of it ends up inside files their agents load, so it
 # is checked against a deliberately narrow grammar before it is written.
 #
@@ -117,6 +132,17 @@ valid_service_name() {
   [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$ ]]
 }
 
+# A local API key, as it will be sent in an `authorization:` header. The proxy
+# itself accepts any non-empty string, so this is narrower than what it allows
+# — deliberately. A key carrying a CR or LF would not stay inside the header
+# curl builds around it; it would terminate that header and let the rest be
+# read as another one. Printable ASCII with no whitespace is what a key
+# actually looks like, and refusing the rest costs nothing real.
+valid_api_key() {
+  local LC_ALL=C
+  [[ $1 =~ ^[A-Za-z0-9._~+/=:-]{1,512}$ ]]
+}
+
 # Serialize a value as a TOML basic string, escaping what the spec requires.
 # The grammar above already excludes every one of these characters, so today
 # this is a no-op — it is here so the file stays well-formed on its own terms
@@ -130,8 +156,16 @@ toml_string() {
 
 valid_port "$PORT" || die "invalid port '$PORT' (expected 1-65535)"
 valid_service_name "$SERVICE" || die "invalid service name '$SERVICE'"
+[[ -z $API_KEY ]] || valid_api_key "$API_KEY" \
+  || die "invalid --api-key (expected printable ASCII, no whitespace)"
 
 BASE_URL="http://localhost:$PORT"
+
+# Curl arguments carrying the local API key, or nothing when none is set.
+# Built as an array so the header is one argument no matter what is in it,
+# and expanded with `"${curl_auth[@]}"` at each call site.
+curl_auth=()
+[[ -n $API_KEY ]] && curl_auth=(-H "authorization: Bearer $API_KEY")
 
 # How to run the proxy, in order of how specific the answer is: an explicit
 # override, a global install, then a source checkout. The checkout is last
@@ -208,8 +242,14 @@ resolve_bun() {
 # ------------------------------------------------------------------- status
 
 # Reports what the panel needs in one payload: is the unit up, is the HTTP
-# server answering, is it signed in, and which clients currently point here.
+# server answering, which models can it offer, and which clients point here.
 # Never fails — an unreachable proxy is a state to draw, not an error.
+#
+# There is no "running but signed out" state to report. The proxy resolves its
+# GitHub and Copilot tokens before it binds the port, so a server that answers
+# at all has already authenticated; one that cannot authenticate exits instead
+# of listening. Sign-in is therefore a question about the token file on disk,
+# not about the server.
 cmd_status() {
   local active="unknown" enabled="unknown"
   if command -v systemctl >/dev/null 2>&1; then
@@ -222,17 +262,53 @@ cmd_status() {
   local unit_installed=false
   [[ -f "$UNIT_DIR/$SERVICE.service" ]] && unit_installed=true
 
+  local has_token=false
+  [[ -s $TOKEN_FILE ]] && has_token=true
+
   local proxy_bin
   proxy_bin=$(resolve_proxy_command)
 
+  # Liveness first, against `/`. That route is registered before the proxy's
+  # optional API-key middleware, so it answers whether or not a key is set —
+  # which makes it the only honest test of "is the server up". Probing a gated
+  # route instead would report a key-protected proxy as down.
+  #
   # A short timeout keeps a hung proxy from freezing the panel's poll.
-  local status_json=""
+  local reachable=false
   if command -v curl >/dev/null 2>&1; then
-    status_json=$(curl -fsS --max-time 2 "$BASE_URL/status" 2>/dev/null || true)
+    [[ $(curl -qfsS --noproxy '*' --max-time 2 --max-filesize 128 "$BASE_URL/" 2>/dev/null) == "Server running" ]] \
+      && reachable=true
   fi
 
-  local reachable=false
-  [[ -n $status_json ]] && reachable=true
+  # Then capability, against `/models`. The status code is the interesting part:
+  # 401 means the proxy is up but wants a key we do not have, which is a
+  # different thing to tell the user than "no models available" — one is fixed
+  # by passing --api-key, the other by waiting or restarting.
+  local models="[]" locked=false
+  if [[ $reachable == true ]]; then
+    local body code
+    if body=$(mktemp); then
+      code=$(curl -qsS --noproxy '*' --max-time 4 --max-filesize 1048576 -o "$body" -w '%{http_code}' \
+        "${curl_auth[@]}" "$BASE_URL/v1/models" 2>/dev/null) || code=000
+      if [[ $code == "401" || $code == "403" ]]; then
+        locked=true
+      elif [[ $code == "200" ]]; then
+        models=$(jq -c '
+          def subset($allowed):
+            if type == "array" then map(select(. as $item | $allowed | index($item))) | unique
+            else null end;
+          [.data[:512][] | select(type == "object")
+            | select(.id | strings | test("\\A[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\\z"))
+            | {id,
+               endpoints: (.supported_endpoints | subset(["/responses"])),
+               efforts: (.capabilities.supports.reasoning_effort
+                         | subset(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"])),
+               context: (.capabilities.limits.max_context_window_tokens | numbers // 0)}]
+        ' "$body" 2>/dev/null) || models='[]'
+      fi
+      rm -f -- "$body"
+    fi
+  fi
 
   jq -n \
     --arg service "$SERVICE" \
@@ -243,7 +319,9 @@ cmd_status() {
     --argjson unitInstalled "$unit_installed" \
     --arg proxyBin "$proxy_bin" \
     --argjson reachable "$reachable" \
-    --argjson status "${status_json:-null}" \
+    --argjson hasToken "$has_token" \
+    --argjson locked "$locked" \
+    --argjson models "$models" \
     --argjson claude "$(claude_state)" \
     --argjson codex "$(codex_state)" \
     '{
@@ -255,7 +333,8 @@ cmd_status() {
       port: $port,
       baseUrl: $baseUrl,
       reachable: $reachable,
-      proxy: $status,
+      hasToken: $hasToken,
+      proxy: { locked: $locked, models: [$models[].id], modelCatalog: $models },
       clients: { claude: $claude, codex: $codex }
     }'
 }
@@ -271,9 +350,9 @@ claude_state() {
     | {
         configured: true,
         wired: (($env.ANTHROPIC_BASE_URL // "") | rtrimstr("/")) == ($base | rtrimstr("/")),
-        model: $env.ANTHROPIC_MODEL,
-        smallModel: $env.ANTHROPIC_SMALL_FAST_MODEL,
-        effort: .effort,
+        model: ($env.ANTHROPIC_MODEL // .model),
+        smallModel: ($env.ANTHROPIC_DEFAULT_HAIKU_MODEL // $env.ANTHROPIC_SMALL_FAST_MODEL),
+        effort: ($env.CLAUDE_CODE_EFFORT_LEVEL // .effortLevel),
         ultracode: (.ultracode == true)
       }
   ' "$CLAUDE_SETTINGS" 2>/dev/null \
@@ -390,26 +469,27 @@ cmd_auth() {
 # the keys the proxy owns are touched.
 cmd_use_claude() {
   need jq
-  local primary="${model:-${COPILOT_PROXY_CLAUDE_MODEL:-claude-opus-5}}"
+  local primary="${model:-${COPILOT_PROXY_CLAUDE_MODEL:-claude-sonnet-5.6[1m]}}"
   local small="${small_model:-${COPILOT_PROXY_CLAUDE_SMALL_MODEL:-claude-sonnet-5}}"
-  local effort="${claude_effort:-${COPILOT_PROXY_CLAUDE_EFFORT:-}}"
+  local effort="${claude_effort:-${COPILOT_PROXY_CLAUDE_EFFORT:-max}}"
 
   # jq --arg escapes these correctly on its own, so this is not about breaking
   # out of the JSON. It is that both values name the model every later request
   # is billed and routed to, and they arrive from the proxy's advertised list
   # — the same grammar the Codex path enforces applies for the same reason.
-  valid_model_id "$primary" || die "invalid --model '$primary'"
-  valid_model_id "$small" || die "invalid --small-model '$small'"
+  valid_model_id "${primary%\[1m\]}" || die "invalid --model '$primary'"
+  valid_model_id "${small%\[1m\]}" || die "invalid --small-model '$small'"
 
-  if [[ -n $effort ]]; then
-    case "$effort" in
-      low|medium|high|xhigh|max) ;;
-      *) die "invalid --effort '$effort' (expected low, medium, high, xhigh, or max)" ;;
-    esac
+  case "$effort" in
+    default) effort="" ;;
+    low|medium|high|xhigh|max) ;;
+    *) die "invalid --effort '$effort' (expected default, low, medium, high, xhigh, or max)" ;;
+  esac
+
+  mkdir -p "$(dirname "$CLAUDE_SETTINGS")" || die "cannot create the Claude Code config directory"
+  if [[ ! -f $CLAUDE_SETTINGS ]]; then
+    (umask 077; echo '{}' >"$CLAUDE_SETTINGS") || die "cannot create $CLAUDE_SETTINGS"
   fi
-
-  mkdir -p "$(dirname "$CLAUDE_SETTINGS")"
-  [[ -f $CLAUDE_SETTINGS ]] || echo '{}' >"$CLAUDE_SETTINGS"
 
   jq -e . "$CLAUDE_SETTINGS" >/dev/null 2>&1 \
     || die "$CLAUDE_SETTINGS is not valid JSON; fix or move it first"
@@ -417,20 +497,17 @@ cmd_use_claude() {
   backup_once "$CLAUDE_SETTINGS"
 
   local tmp
-  tmp=$(mktemp)
-  # `effort` and `ultracode` are top-level settings, not env vars, so they are
-  # applied separately from the proxy block. Passing no value removes the key
-  # rather than writing a sentinel: absent and "default" are the same state to
-  # Claude Code, and leaving a stale pin behind would be a surprise later.
+  tmp=$(mktemp "$CLAUDE_SETTINGS.XXXXXX") || die "cannot create settings temp file"
   jq \
     --arg base "$BASE_URL/" \
+    --arg token "${API_KEY:-dummy}" \
     --arg model "$primary" \
     --arg small "$small" \
     --arg effort "$effort" \
     --arg ultracode "$ultracode" \
     '.env = ((.env // {}) + {
        ANTHROPIC_BASE_URL: $base,
-       ANTHROPIC_AUTH_TOKEN: "dummy",
+       ANTHROPIC_AUTH_TOKEN: $token,
        ANTHROPIC_MODEL: $model,
        ANTHROPIC_DEFAULT_SONNET_MODEL: $model,
        ANTHROPIC_SMALL_FAST_MODEL: $small,
@@ -438,12 +515,14 @@ cmd_use_claude() {
        DISABLE_NON_ESSENTIAL_MODEL_CALLS: "1",
        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
      })
-     | if $effort == "" then del(.effort) else .effort = $effort end
+     | del(.effort)
+     | if $effort == "" then del(.env.CLAUDE_CODE_EFFORT_LEVEL)
+       else .env.CLAUDE_CODE_EFFORT_LEVEL = $effort end
      | if $ultracode == "" then .
        elif $ultracode == "true" then .ultracode = true
        else del(.ultracode) end' "$CLAUDE_SETTINGS" >"$tmp" \
-    || die "failed to update $CLAUDE_SETTINGS"
-  mv "$tmp" "$CLAUDE_SETTINGS"
+    || { rm -f -- "$tmp"; die "failed to update $CLAUDE_SETTINGS"; }
+  mv -- "$tmp" "$CLAUDE_SETTINGS" || die "failed to replace $CLAUDE_SETTINGS"
   echo "Claude Code now uses $BASE_URL ($primary / $small${effort:+, effort $effort}${ultracode:+, ultracode $ultracode})"
 }
 
@@ -452,17 +531,17 @@ cmd_unset_claude() {
   [[ -f $CLAUDE_SETTINGS ]] || { echo "Nothing to undo"; return; }
   backup_once "$CLAUDE_SETTINGS"
   local tmp
-  tmp=$(mktemp)
+  tmp=$(mktemp "$CLAUDE_SETTINGS.XXXXXX") || die "cannot create settings temp file"
   jq 'if .env then .env |= del(
         .ANTHROPIC_BASE_URL, .ANTHROPIC_AUTH_TOKEN, .ANTHROPIC_MODEL,
         .ANTHROPIC_DEFAULT_SONNET_MODEL, .ANTHROPIC_SMALL_FAST_MODEL,
         .ANTHROPIC_DEFAULT_HAIKU_MODEL, .DISABLE_NON_ESSENTIAL_MODEL_CALLS,
-        .CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+        .CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, .CLAUDE_CODE_EFFORT_LEVEL
       ) else . end
       | if (.env | length) == 0 then del(.env) else . end
       | del(.effort, .ultracode)' \
-    "$CLAUDE_SETTINGS" >"$tmp" || die "failed to update $CLAUDE_SETTINGS"
-  mv "$tmp" "$CLAUDE_SETTINGS"
+    "$CLAUDE_SETTINGS" >"$tmp" || { rm -f -- "$tmp"; die "failed to update $CLAUDE_SETTINGS"; }
+  mv -- "$tmp" "$CLAUDE_SETTINGS" || die "failed to replace $CLAUDE_SETTINGS"
   echo "Removed proxy settings from Claude Code"
 }
 
@@ -505,8 +584,8 @@ new_disable_nonce() {
 }
 
 cmd_use_codex() {
-  local primary="${model:-${COPILOT_PROXY_CODEX_MODEL:-gpt-5.5}}"
-  local effort="${reasoning_effort:-${COPILOT_PROXY_CODEX_EFFORT:-high}}"
+  local primary="${model:-${COPILOT_PROXY_CODEX_MODEL:-gpt-6.2-sol}}"
+  local effort="${reasoning_effort:-${COPILOT_PROXY_CODEX_EFFORT:-max}}"
 
   # Checked before anything is written, not after: a model id carrying a quote
   # or a newline would close the TOML string below and append keys of its own
@@ -538,7 +617,10 @@ cmd_use_codex() {
   nonce=$(new_disable_nonce)
   marker="$CODEX_DISABLED_TAG$nonce#"
 
-  local head_block tail_block
+  local head_block tail_block token_line=""
+  if [[ -n $API_KEY ]]; then
+    token_line=$'\n'experimental_bearer_token="$(toml_string "$API_KEY")"
+  fi
   head_block=$(cat <<BLOCK
 $CODEX_BEGIN
 $CODEX_DISABLED_TAG$nonce
@@ -553,7 +635,7 @@ $CODEX_PROVIDER_BEGIN
 [model_providers.copilot_proxy]
 name = "GitHub Copilot via copilot-proxy-api"
 base_url = $(toml_string "$BASE_URL/v1")
-wire_api = "responses"
+wire_api = "responses"$token_line
 $CODEX_PROVIDER_END
 BLOCK
 )
@@ -741,7 +823,7 @@ cmd_unset_codex() {
 backup_once() {
   local file="$1"
   local backup="$file.omarchy-copilot-proxy.bak"
-  [[ -f $backup ]] || cp "$file" "$backup" 2>/dev/null || true
+  [[ -f $backup ]] || cp -p -- "$file" "$backup" || die "cannot back up $file"
 }
 
 cmd_dashboard() {

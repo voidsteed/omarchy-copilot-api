@@ -5,11 +5,15 @@ import Quickshell.Io
 // State layer for the Copilot Proxy panel.
 //
 // Every fact the panel draws arrives through `omarchy-copilot-proxy status`,
-// which folds systemd state, the proxy's own /status endpoint, Copilot quota,
-// and the current Claude/Codex wiring into one JSON document. Keeping the
+// which folds systemd state, a liveness probe, the proxy's model catalog, and
+// the current Claude/Codex wiring into one JSON document. Keeping the
 // shelling-out here means the panel is a pure function of `snapshot`, and the
 // side-effecting commands all funnel through one place that knows how to
 // serialize them.
+//
+// Quota is the one exception: it is fetched straight from the proxy's /usage,
+// because it changes on its own schedule and a failed quota call should not
+// invalidate everything else the status poll just learned.
 Item {
   id: root
   visible: false
@@ -23,44 +27,23 @@ Item {
   property QtObject bar: null
 
   function setting(name, fallback) {
-    var value = settings ? settings[name] : undefined
+    var current = pendingSettings || settings
+    var value = current ? current[name] : undefined
     return value === undefined || value === null ? fallback : value
   }
 
-  readonly property bool canPersist: !!bar && !!bar.shell
-    && typeof bar.shell.mutateShellConfig === "function"
-
-  /**
-   * Persist one setting into this widget's entry in shell.json.
-   *
-   * The entry is found by plugin id across every bar region, because a user
-   * who moved the widget to another section should not lose the ability to
-   * configure it. `settings` is updated locally too: the bar pushes the new
-   * value back down eventually, but the UI should not wait for a file write
-   * to show what was just clicked.
-   */
+  // Keep the local value available while Omarchy reloads the widget settings.
   function persistSetting(name, value) {
-    var next = {}
-    for (var key in settings) next[key] = settings[key]
+    var next = Object.assign({}, root.pendingSettings || root.settings)
     next[name] = value
-    settings = next
-
-    if (!canPersist) return
-    bar.shell.mutateShellConfig(function(config) {
-      if (!config.bar || !config.bar.layout) return
-      var regions = ["left", "center", "right"]
-      for (var r = 0; r < regions.length; r++) {
-        var entries = config.bar.layout[regions[r]]
-        if (!Array.isArray(entries)) continue
-        for (var i = 0; i < entries.length; i++) {
-          var entry = entries[i]
-          if (!entry || entry.id !== root.moduleId) continue
-          entry[name] = value
-          return
-        }
-      }
-    })
+    pendingSettings = next
+    if (bar && bar.shell && typeof bar.shell.updateEntryInline === "function") {
+      bar.shell.updateEntryInline(root.moduleId, next)
+    }
   }
+
+  property var pendingSettings: null
+  onSettingsChanged: pendingSettings = null
 
   readonly property string moduleId: "voidsteed.copilot-proxy"
 
@@ -75,12 +58,20 @@ Item {
   // what makes checking the name sufficient there.
   readonly property bool serviceNameValid: /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$/.test(service)
   readonly property int refreshIntervalSec: Math.max(30, Number(setting("refreshIntervalSec", 300)))
-  readonly property string claudeModel: String(setting("claudeModel", "claude-opus-5"))
+  readonly property string claudeModel: String(setting("claudeModel", "claude-sonnet-5.6[1m]"))
   readonly property string claudeSmallModel: String(setting("claudeSmallModel", "claude-sonnet-5"))
-  readonly property string claudeEffort: String(setting("claudeEffort", "default"))
+  readonly property string claudeEffort: effortFor(claudeEffortOptions, setting("claudeEffort", "max"), "default")
   readonly property bool claudeUltracode: setting("claudeUltracode", false) === true
-  readonly property string codexModel: String(setting("codexModel", "gpt-5.5"))
-  readonly property string codexReasoningEffort: String(setting("codexReasoningEffort", "high"))
+  readonly property string codexModel: String(setting("codexModel", "gpt-6.2-sol"))
+  readonly property string codexReasoningEffort: effortFor(codexEffortOptions, setting("codexReasoningEffort", "max"), "high")
+
+  // Only needed when the proxy was started with --api-key. Mirrors
+  // valid_api_key() in the helper: printable ASCII, no whitespace, so the
+  // value cannot terminate the `authorization:` header it is placed in and
+  // introduce a second one. An invalid key is dropped rather than sent, which
+  // surfaces as the locked state instead of as a malformed request.
+  readonly property string apiKey: String(setting("apiKey", ""))
+  readonly property bool apiKeyValid: /^[A-Za-z0-9._~+\/=:-]{1,512}$/.test(apiKey)
 
   // The helper lives next to this file, so a plugin installed anywhere is
   // still able to find its own binary without touching PATH.
@@ -101,59 +92,25 @@ Item {
   readonly property bool activating: activeState === "activating"
   readonly property bool failed: activeState === "failed"
   readonly property bool reachable: snapshot ? snapshot.reachable === true : false
-  readonly property string baseUrl: snapshot ? String(snapshot.baseUrl || "") : "http://localhost:" + port
-  readonly property bool proxyInstalled: snapshot ? String(snapshot.proxyCommand || "") !== "" : false
+  readonly property string baseUrl: "http://localhost:" + port
+  readonly property bool commandAvailable: !!snapshot && !!snapshot.proxyCommand
+  readonly property bool proxyInstalled: commandAvailable || unitInstalled || reachable
+  readonly property bool canStartOrStop: unitInstalled || (commandAvailable && hasToken)
+
+  // Whether this machine has ever completed a sign-in, read off the token file
+  // rather than asked over HTTP. The proxy resolves its tokens before it binds
+  // the port, so an unauthenticated proxy is not a server that answers "no" —
+  // it is a server that never starts. The panel has to know the difference
+  // before offering to start it.
+  readonly property bool hasToken: snapshot ? snapshot.hasToken === true : false
 
   readonly property var proxyStatus: snapshot ? snapshot.proxy : null
-  readonly property bool authenticated: proxyStatus ? proxyStatus.authenticated === true : false
-  readonly property bool ready: proxyStatus ? proxyStatus.ready === true : false
-  readonly property string githubUser: proxyStatus && proxyStatus.user ? String(proxyStatus.user) : ""
-  readonly property var models: proxyStatus && proxyStatus.models ? proxyStatus.models : []
 
-  readonly property var authSession: proxyStatus && proxyStatus.auth ? proxyStatus.auth : null
-  readonly property string authStatus: authSession ? String(authSession.status || "idle") : "idle"
-  readonly property string userCode: authSession ? sanitizedUserCode(authSession.userCode) : ""
-
-  // Where the sign-in button sends the browser. The proxy supplies this, and
-  // the proxy is a separate program listening on a port — so the value is
-  // treated as untrusted input rather than as a fact. Only GitHub's own
-  // device-login page is ever opened; anything else falls back to the
-  // canonical URL instead of being honoured.
-  readonly property string deviceLoginUrl: "https://github.com/login/device"
-  readonly property string verificationUri: {
-    var advertised = authSession ? String(authSession.verificationUri || "") : ""
-    return isDeviceLoginUrl(advertised) ? advertised : deviceLoginUrl
-  }
-  readonly property bool authPending: authStatus === "pending"
-
-  /**
-   * Whether a URL is GitHub's device-login page and nothing else.
-   *
-   * Fails closed: the whole string has to be the expected URL, so a `file://`
-   * path, a `javascript:` payload, a lookalike host, or a redirector with the
-   * real URL in its query string are all rejected. Matching the parsed
-   * authority rather than a prefix is deliberate — `https://github.com.evil.tld`
-   * and `https://evil.tld/?x=https://github.com/login/device` both pass a
-   * `startsWith` check, as does `https://github.com@evil.tld/...`, where the
-   * real host sits after credentials.
-   *
-   * Anchored at both ends, so there is no query string or fragment to carry a
-   * payload and no trailing-slash variant to normalize away. GitHub's device
-   * page needs neither: the code is typed in, not passed in the URL.
-   */
-  function isDeviceLoginUrl(url) {
-    return String(url || "").toLowerCase() === deviceLoginUrl
-  }
-
-  // The code is drawn into the panel and copied to the clipboard, so it is
-  // held to the shape GitHub actually issues (`ABCD-1234`). Checked as it
-  // arrived rather than trimmed first: whitespace around it means the value
-  // is not what it claims to be, and quietly cleaning it up would hide that
-  // while still putting the result on the clipboard.
-  function sanitizedUserCode(code) {
-    var text = String(code || "")
-    return /^[A-Za-z0-9-]{1,32}$/.test(text) ? text : ""
-  }
+  // Up, but refusing to answer for its models: the proxy was started with
+  // --api-key and the helper was not given one. Worth naming as its own state,
+  // since the fix is a setting rather than a restart.
+  readonly property bool locked: proxyStatus ? proxyStatus.locked === true : false
+  readonly property var models: proxyStatus && proxyStatus.modelCatalog ? proxyStatus.modelCatalog : []
 
   readonly property var claudeClient: snapshot && snapshot.clients ? snapshot.clients.claude : null
   readonly property var codexClient: snapshot && snapshot.clients ? snapshot.clients.codex : null
@@ -258,44 +215,12 @@ Item {
 
   property var usageRecord: null
 
-  // -------------------------------------------------------------- history
-
-  // What this proxy served, per local day, oldest first. Distinct from the
-  // quota above: that is what GitHub metered across every client, this is
-  // what came through here.
-  readonly property var recentDays: {
-    var status = root.proxyStatus
-    if (!status || !status.history || !status.history.recentDays) return []
-    return status.history.recentDays
-  }
-
-  readonly property int historyTotal: {
-    var status = root.proxyStatus
-    return status && status.history ? Number(status.history.total || 0) : 0
-  }
-
-  readonly property int weekRequests: {
-    var days = root.recentDays
-    var total = 0
-    for (var i = 0; i < days.length; i++) total += Number(days[i].requests || 0)
-    return total
-  }
-
-  readonly property int weekPeak: {
-    var days = root.recentDays
-    var peak = 0
-    for (var i = 0; i < days.length; i++) peak = Math.max(peak, Number(days[i].requests || 0))
-    return peak
-  }
-
-  readonly property bool hasHistory: weekRequests > 0
-
   // ------------------------------------------------------------- polling
 
   Process {
     id: statusProcess
     running: false
-    command: [root.helper, "status", "--port", String(root.port), "--service", root.service]
+    command: root.helperArgs("status")
 
     stdout: StdioCollector {
       waitForEnd: true
@@ -303,7 +228,7 @@ Item {
     }
     stderr: StdioCollector {
       waitForEnd: true
-      onStreamFinished: if (text.trim() !== "") root.lastError = text.trim()
+      onStreamFinished: if (text.trim() !== "") root.lastError = text.trim().slice(0, 512)
     }
   }
 
@@ -319,10 +244,11 @@ Item {
       if (parsed && typeof parsed === "object") {
         root.snapshot = parsed
         root.everLoaded = true
-        root.lastError = ""
-        // Quota is only fetchable once the proxy is up and signed in; asking
-        // otherwise just logs a connection refusal every poll.
-        if (root.reachable && root.authenticated) root.refreshUsage()
+        // A reachable proxy is an authenticated one — it resolves its tokens
+        // before it listens — so reachability is the whole precondition for
+        // asking about quota. Asking while it is down just logs a connection
+        // refusal every poll.
+        if (root.reachable && !root.locked) root.refreshUsage()
         else root.usageRecord = null
       }
     } catch (e) {
@@ -333,7 +259,14 @@ Item {
   Process {
     id: usageProcess
     running: false
-    command: ["curl", "-fsS", "--max-time", "4", root.baseUrl + "/usage"]
+    // Carries the local API key when one is configured, for the same reason
+    // the helper does: /usage sits behind the proxy's optional key gate, and
+    // without it a key-protected proxy reports no quota at all.
+    command: {
+      var argv = ["curl", "-qfsS", "--noproxy", "*", "--max-time", "4", "--max-filesize", "262144"]
+      if (root.apiKeyValid) argv = argv.concat(["-H", "authorization: Bearer " + root.apiKey])
+      return argv.concat([root.baseUrl + "/usage"])
+    }
 
     stdout: StdioCollector {
       waitForEnd: true
@@ -359,11 +292,10 @@ Item {
     }
   }
 
-  // Poll fast while a login is in flight or the service is mid-transition —
-  // both resolve in seconds and the panel should not sit on a stale answer —
-  // and fall back to the configured interval once things settle.
+  // Poll fast while the service is mid-transition — that resolves in seconds
+  // and the panel should not sit on a stale answer — and fall back to the
+  // configured interval once things settle.
   readonly property int pollIntervalMs: {
-    if (root.authPending) return 2000
     if (root.activating) return 2000
     return root.refreshIntervalSec * 1000
   }
@@ -391,21 +323,27 @@ Item {
     var seen = {}
 
     for (var i = 0; i < available.length; i++) {
-      var id = String(available[i])
-      if (!modelSuitable(kind, id)) continue
+      var entry = available[i]
+      if (!modelSuitable(kind, entry) || seen[entry.id]) continue
+      var id = entry.id
       seen[id] = true
       options.push({ value: id, label: id, description: modelFamily(id) })
+      if (kind === "claude" && entry.context >= 1000000) {
+        var longContext = id + "[1m]"
+        seen[longContext] = true
+        options.push({ value: longContext, label: longContext, description: "1M context window" })
+      }
     }
 
     var current = String(selected || "")
     // The kept-but-missing entry still has to be well-formed. It comes from
     // the persisted setting rather than the live list, which is the one path
     // into this list that does not already pass modelSuitable().
-    if (current !== "" && !seen[current] && validModelId(current)) {
+    if (!seen[current] && (kind === "claude" ? validClaudeModelId(current) : validModelId(current))) {
       options.unshift({
         value: current,
         label: current,
-        description: available.length > 0 ? "not offered by your plan" : "current"
+        description: available.length > 0 ? "unavailable" : "current"
       })
     }
     return options
@@ -420,7 +358,8 @@ Item {
   // literal string meant every model past that line — gpt-6 and later — was
   // silently missing from the dropdown the day it shipped, including one a
   // user could already be running.
-  function modelSuitable(kind, id) {
+  function modelSuitable(kind, entry) {
+    var id = entry.id
     // First gate is shape, not suitability: this list arrives from the proxy
     // and a chosen entry is passed through to the helper, which writes it into
     // ~/.codex/config.toml. The helper enforces the same grammar and refuses
@@ -431,7 +370,11 @@ Item {
     if (id.indexOf("embedding") >= 0) return false
     if (id.indexOf("trajectory-") === 0) return false
     if (kind === "claude") return id.indexOf("claude-") === 0
-    if (kind === "codex") return gptMajorVersion(id) >= 5
+    if (kind === "codex") {
+      return Array.isArray(entry.endpoints)
+        ? entry.endpoints.indexOf("/responses") >= 0
+        : gptMajorVersion(id) >= 5
+    }
     return true
   }
 
@@ -459,12 +402,19 @@ Item {
     return /^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,127}$/.test(String(id || ""))
   }
 
+  function bareClaudeModel(id) {
+    return String(id || "").replace(/\[1m\]$/, "")
+  }
+
+  function validClaudeModelId(id) {
+    return validModelId(bareClaudeModel(id))
+  }
+
   function modelFamily(id) {
     if (id.indexOf("claude-opus") === 0) return "Anthropic · heavy"
     if (id.indexOf("claude-sonnet") === 0) return "Anthropic · balanced"
     if (id.indexOf("claude-haiku") === 0) return "Anthropic · fast"
     if (id.indexOf("claude-") === 0) return "Anthropic"
-    if (id.indexOf("gpt-5") === 0) return "OpenAI · current"
     if (id.indexOf("gpt-") === 0) return "OpenAI"
     if (id.indexOf("gemini-") === 0) return "Google"
     if (id.indexOf("grok-") === 0) return "xAI"
@@ -475,7 +425,7 @@ Item {
   readonly property var claudeSmallModelOptions: modelOptions("claude", root.claudeSmallModel)
   readonly property var codexModelOptions: modelOptions("codex", root.codexModel)
 
-  readonly property var codexEffortOptions: [
+  readonly property var codexEffortOptions: supportedEffortOptions(root.codexModel, [
     { value: "minimal", label: "minimal", description: "least deliberate" },
     { value: "low", label: "low", description: "fast" },
     { value: "medium", label: "medium", description: "balanced" },
@@ -483,19 +433,33 @@ Item {
     { value: "xhigh", label: "xhigh", description: "more thorough" },
     { value: "max", label: "max", description: "very thorough" },
     { value: "ultra", label: "ultra", description: "slowest, most thorough" }
-  ]
+  ])
 
   // Claude Code's own --effort levels. "default" is not one of them: it means
   // leave the setting out entirely and let Claude Code decide, which is a
   // different state from pinning a level and the one a fresh install has.
-  readonly property var claudeEffortOptions: [
+  readonly property var claudeEffortOptions: supportedEffortOptions(bareClaudeModel(root.claudeModel), [
     { value: "default", label: "default", description: "let Claude Code choose" },
     { value: "low", label: "low", description: "fast" },
     { value: "medium", label: "medium", description: "balanced" },
     { value: "high", label: "high", description: "thorough" },
     { value: "xhigh", label: "xhigh", description: "more thorough" },
     { value: "max", label: "max", description: "slowest, most thorough" }
-  ]
+  ])
+
+  function supportedEffortOptions(id, options) {
+    var entry = root.models.find(function(model) { return model.id === id })
+    if (!entry || !Array.isArray(entry.efforts)) return options
+    var supported = options.filter(function(option) {
+      return option.value === "default" || entry.efforts.indexOf(option.value) >= 0
+    })
+    return supported.length > 0 ? supported : options
+  }
+
+  function effortFor(options, preferred, fallback) {
+    if (isOption(options, preferred)) return preferred
+    return isOption(options, fallback) ? fallback : options[0].value
+  }
 
   // Changing a model only means something once it is written to the client's
   // config, so a change to an already-wired client rewires it immediately.
@@ -505,13 +469,13 @@ Item {
   // so a bad id cannot be written once and then replayed out of settings.json
   // on every later start.
   function setClaudeModel(id) {
-    if (id === root.claudeModel || !validModelId(id)) return
+    if (id === root.claudeModel || !validClaudeModelId(id)) return
     persistSetting("claudeModel", id)
     if (root.claudeWired) useClaude()
   }
 
   function setClaudeSmallModel(id) {
-    if (id === root.claudeSmallModel || !validModelId(id)) return
+    if (id === root.claudeSmallModel || !validClaudeModelId(id)) return
     persistSetting("claudeSmallModel", id)
     if (root.claudeWired) useClaude()
   }
@@ -571,8 +535,7 @@ Item {
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: if (text.trim() !== "") {
-        root.lastError = text.trim()
-        console.warn("copilot-proxy", text.trim())
+        root.lastError = text.trim().slice(0, 512)
       }
     }
   }
@@ -590,10 +553,15 @@ Item {
   }
 
   function helperArgs(action) {
-    return [root.helper, action, "--port", String(root.port), "--service", root.service]
+    var argv = [root.helper, action, "--port", String(root.port), "--service", root.service]
+    // Passed only when it passes the grammar. The helper validates it again
+    // and refuses outright, so sending a malformed key would turn every
+    // action into an error instead of just leaving the panel locked.
+    if (root.apiKeyValid) argv = argv.concat(["--api-key", root.apiKey])
+    return argv
   }
 
-  function start() { runAction(helperArgs("start")) }
+  function start() { if (canStartOrStop) runAction(helperArgs("start")) }
   function stop() { runAction(helperArgs("stop")) }
   function restart() { runAction(helperArgs("restart")) }
   function installUnit() { runAction(helperArgs("install-unit")) }
@@ -605,18 +573,13 @@ Item {
   // are checked here too, where they actually leave QML. The helper rejects
   // them a second time; none of the three layers is load-bearing alone.
   function useClaude() {
-    if (!validModelId(root.claudeModel) || !validModelId(root.claudeSmallModel)) {
+    if (!validClaudeModelId(root.claudeModel) || !validClaudeModelId(root.claudeSmallModel)) {
       root.lastError = "Refusing to apply an invalid model id"
       return
     }
     var argv = helperArgs("use-claude")
-      .concat(["--model", root.claudeModel, "--small-model", root.claudeSmallModel])
-    // "default" means omit the key, so it is expressed by not passing a flag
-    // rather than by writing the word "default" into settings.json.
-    if (root.claudeEffort !== "default" && isOption(root.claudeEffortOptions, root.claudeEffort)) {
-      argv = argv.concat(["--effort", root.claudeEffort])
-    }
-    if (root.claudeUltracode) argv = argv.concat(["--ultracode"])
+      .concat(["--model", root.claudeModel, "--small-model", root.claudeSmallModel,
+               "--effort", root.claudeEffort, root.claudeUltracode ? "--ultracode" : "--no-ultracode"])
     runAction(argv)
   }
 
@@ -625,51 +588,21 @@ Item {
       root.lastError = "Refusing to apply an invalid model id"
       return
     }
-    var effort = isOption(root.codexEffortOptions, root.codexReasoningEffort)
-      ? root.codexReasoningEffort : "high"
     runAction(helperArgs("use-codex")
-      .concat(["--model", root.codexModel, "--reasoning-effort", effort]))
+      .concat(["--model", root.codexModel, "--reasoning-effort", root.codexReasoningEffort]))
   }
 
   function unsetClaude() { runAction(helperArgs("unset-claude")) }
   function unsetCodex() { runAction(helperArgs("unset-codex")) }
 
-  // Sign-in is the one action that talks to the proxy rather than the helper:
-  // it needs the server already running to host the device-flow session.
-  Process {
-    id: authProcess
-    running: false
-    command: ["curl", "-fsS", "--max-time", "10", "-X", "POST", root.baseUrl + "/status/auth/start"]
-    onExited: root.refresh()
-    stderr: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: if (text.trim() !== "") root.lastError = "Sign-in failed. Is the proxy running?"
-    }
-  }
-
-  function signIn() {
-    if (!authProcess.running) authProcess.running = true
-  }
-
-  Process { id: openProcess; running: false }
-
-  function openVerificationPage() {
-    if (openProcess.running) return
-    // Re-checked here rather than trusted from the property. `verificationUri`
-    // already filters, but this is the line that hands a string to a URL
-    // handler, and that is where the guarantee has to hold — a later edit that
-    // loosens the property should not silently widen what gets opened.
-    var url = isDeviceLoginUrl(root.verificationUri) ? root.verificationUri : root.deviceLoginUrl
-    openProcess.command = ["xdg-open", url]
-    openProcess.running = true
-  }
-
-  Process { id: copyProcess; running: false }
-
-  function copyCode() {
-    if (root.userCode === "" || copyProcess.running) return
-    copyProcess.command = ["wl-copy", "--", root.userCode]
-    copyProcess.running = true
+  // Sign-in cannot happen in the panel, and cannot happen through the service
+  // either: the proxy authenticates before it binds a port, so a unit started
+  // without a token crash-loops rather than hosting its own login. The flow is
+  // a blocking device-code prompt, which needs a terminal — so the panel hands
+  // off to one and lets the next status poll notice the token that appears.
+  //
+  function signInTerminal() {
+    Quickshell.execDetached(["omarchy-launch-tui", root.helper, "auth"])
   }
 
   // ------------------------------------------------------------ formatting
@@ -705,37 +638,23 @@ Item {
     return "resets in " + Math.max(1, minutes) + "m"
   }
 
-  function dayLabel(date) {
-    var parsed = new Date(String(date || "") + "T00:00:00")
-    if (isNaN(parsed.getTime())) return ""
-    return ["S", "M", "T", "W", "T", "F", "S"][parsed.getDay()]
-  }
-
-  function dayTooltip(day) {
-    if (!day) return ""
-    var parsed = new Date(String(day.date) + "T00:00:00")
-    var count = Number(day.requests || 0)
-    var label = isNaN(parsed.getTime()) ? String(day.date)
-      : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][parsed.getDay()]
-        + " " + (parsed.getMonth() + 1) + "/" + parsed.getDate()
-    return label + " · " + count + (count === 1 ? " request" : " requests")
-  }
-
   // What the panel says under the title. Ordered by what blocks you next:
-  // a missing binary before a missing unit, a stopped proxy before a
-  // sign-in, since each one is a prerequisite for the next.
+  // a missing binary before a missing token, a missing token before a stopped
+  // service, since each one is a prerequisite for the next.
+  //
+  // There is no "signed out" rung below a running proxy. A proxy that could
+  // not authenticate never reaches the point of listening, so "running" and
+  // "signed in" are the same fact, reported once.
   readonly property string statusText: {
     if (!everLoaded) return "Checking"
     if (!proxyInstalled) return "copilot-proxy-api not installed"
+    if (!hasToken && !reachable && commandAvailable && !unitInstalled) return "Not signed in"
     if (!unitInstalled) return "Service not installed"
     if (failed) return "Service failed"
     if (activating) return "Starting"
     if (!running) return "Stopped"
     if (!reachable) return "Starting"
-    if (authPending) return "Waiting for GitHub"
-    if (!authenticated) return "Not signed in"
-    if (!ready) return "Connecting to Copilot"
-    if (githubUser !== "") return githubUser
+    if (locked) return "Running · needs API key"
     return "Running"
   }
 }

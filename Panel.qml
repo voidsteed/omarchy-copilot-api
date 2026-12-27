@@ -3,25 +3,29 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Bar icon plus panel for the Copilot proxy.
 //
-// The panel is a ladder: install the service, start it, sign in to GitHub,
+// The panel is a ladder: sign in to GitHub, install the service, start it,
 // then point a client at it. Each rung only appears once the one below it is
 // done, so the panel always shows exactly one obvious next action instead of a
 // wall of controls that mostly do not apply yet.
+//
+// Sign-in leads because the proxy authenticates before it opens a port: a unit
+// started without a token does not run signed-out, it crash-loops.
 Panel {
   id: root
   moduleName: "voidsteed.copilot-proxy"
   ipcTarget: "copilot-proxy"
   manageIpc: false
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: Commons.Color.popups.text
+  readonly property color urgent: Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
-  readonly property color track: Style.selectedFillFor(foreground, Color.accent)
-  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  readonly property color track: Style.selectedFillFor(foreground, Commons.Color.accent)
+  readonly property string fontFamily: Style.font.family
 
   readonly property bool hideWhenStopped: setting("hideWhenStopped", false) === true
 
@@ -158,9 +162,9 @@ Panel {
             trailingControl: Component {
               ToggleSwitch {
                 checked: model.running || model.activating
-                enabled: model.proxyInstalled && !model.activating
+                enabled: model.canStartOrStop && !model.activating
                 foreground: root.foreground
-                accent: Color.accent
+                accent: Commons.Color.accent
                 onToggled: model.running ? model.stop() : model.start()
               }
             }
@@ -198,10 +202,10 @@ Panel {
           }
 
           Button {
-            visible: model.everLoaded && model.proxyInstalled && !model.unitInstalled
+            visible: model.everLoaded && model.commandAvailable && model.hasToken && !model.unitInstalled
             width: parent.width
             text: "Install service"
-            tooltipText: "Write ~/.config/systemd/user/" + model.service + ".service"
+            tooltipText: "Create the systemd user unit"
             iconText: "󰑮"
             bordered: true
             focusable: true
@@ -212,11 +216,17 @@ Panel {
 
           // ---------------------------------------------- sign in
           //
-          // The device-code card. Shows the code, a way to copy it, and a way
-          // to open the page — the three things the flow needs — and polls
-          // itself out of existence once GitHub approves.
+          // Sign-in is a terminal hand-off, not an in-panel flow. The proxy
+          // resolves its GitHub token before it binds a port, so it cannot
+          // host its own first login — there is no server to talk to until
+          // the login has already happened. The device-code prompt blocks,
+          // which a panel cannot do, so this opens a terminal and lets the
+          // next poll notice the token that appears.
+          //
+          // Sits above the service rungs deliberately: starting an unsigned
+          // proxy just crash-loops the unit.
           Column {
-            visible: model.reachable && !model.authenticated
+            visible: model.everLoaded && model.commandAvailable && !model.reachable && !model.hasToken
             width: parent.width
             spacing: Style.space(8)
 
@@ -229,93 +239,52 @@ Panel {
             }
 
             Button {
-              visible: !model.authPending
               width: parent.width
               text: "Sign in to GitHub"
-              iconText: "󰊤"
+              tooltipText: "Opens a terminal for the device-code login"
+              iconText: "\udb80\udea4"
               bordered: true
               focusable: true
               foreground: root.foreground
               fontFamily: root.fontFamily
-              onClicked: model.signIn()
+              onClicked: { model.signInTerminal(); root.close() }
             }
 
-            // The code, large and monospaced, because it gets typed by hand
-            // into a browser on a device that may not be this one.
-            BorderSurface {
-              visible: model.authPending
+            Text {
               width: parent.width
-              implicitHeight: codeColumn.implicitHeight + Style.space(16)
-              color: Style.normalFillFor(root.foreground, Color.accent)
-              borderSpec: Border.controlSpec("normal", root.foreground, Color.accent)
-              radius: Style.cornerRadius
-
-              Column {
-                id: codeColumn
-                anchors.centerIn: parent
-                width: parent.width - Style.space(16)
-                spacing: Style.space(8)
-
-                Text {
-                  anchors.horizontalCenter: parent.horizontalCenter
-                  text: model.userCode
-                  color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.heading
-                  font.bold: true
-                  font.letterSpacing: 3
-                }
-
-                Row {
-                  anchors.horizontalCenter: parent.horizontalCenter
-                  spacing: Style.space(8)
-
-                  Button {
-                    text: "Copy"
-                    iconText: "󰆏"
-                    bordered: true
-                    focusable: true
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    fontSize: Style.font.bodySmall
-                    onClicked: model.copyCode()
-                  }
-
-                  Button {
-                    text: "Open GitHub"
-                    iconText: "󰖟"
-                    bordered: true
-                    focusable: true
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    fontSize: Style.font.bodySmall
-                    onClicked: model.openVerificationPage()
-                  }
-                }
-
-                Text {
-                  anchors.horizontalCenter: parent.horizontalCenter
-                  text: "Waiting for approval…"
-                  color: root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
-              }
+              text: "Opens a terminal. Enter the code GitHub shows you, then come back."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
             }
           }
 
           // ---------------------------------------------- quota meter
-          // ---------------------------------------------- usage
           //
-          // Two different questions, in order: what GitHub has metered
-          // (the quota, shared across every Copilot client you use), and
-          // what this proxy actually served (the week, local to here).
+          // What GitHub has metered across every Copilot client you use —
+          // not what this proxy in particular served. The proxy keeps no
+          // per-day record of its own, so that second question is one the
+          // panel cannot answer and does not pretend to.
           Column {
-            visible: model.quotaBuckets.length > 0 || model.hasHistory
+            visible: model.quotaBuckets.length > 0 || model.locked
             width: parent.width
             spacing: Style.space(10)
 
             PanelSeparator { width: parent.width; foreground: root.foreground }
+
+            // A locked proxy is up and serving requests; it just will not
+            // answer this panel's questions without the key it was started
+            // with. Saying so beats an empty space where the meters go.
+            Text {
+              visible: model.locked
+              width: parent.width
+              text: "Quota hidden — this proxy was started with --api-key. Add the key in the widget settings to show it."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
 
             Repeater {
               model: model.quotaBuckets
@@ -343,50 +312,6 @@ Panel {
                   if (index === 0 && model.plan !== "") text += " · " + model.plan
                   return text
                 }
-              }
-            }
-
-            // Local history. Hidden until there is something to show: an
-            // empty chart on a fresh install is noise, not information.
-            Column {
-              visible: model.hasHistory
-              width: parent.width
-              spacing: Style.space(6)
-
-              Row {
-                width: parent.width
-
-                PanelSectionHeader {
-                  id: weekHeader
-                  text: "LAST 7 DAYS"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                }
-
-                Item {
-                  width: Math.max(0, parent.width - weekHeader.implicitWidth - weekTotal.implicitWidth)
-                  height: 1
-                }
-
-                Text {
-                  id: weekTotal
-                  anchors.verticalCenter: weekHeader.verticalCenter
-                  text: model.formatCount(model.weekRequests)
-                    + (model.weekRequests === 1 ? " request" : " requests")
-                  color: root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
-              }
-
-              Sparkline {
-                width: parent.width
-                days: model.recentDays
-                peak: model.weekPeak
-                foreground: root.foreground
-                track: root.track
-                fontFamily: root.fontFamily
-                tooltipFor: function(day) { return model.dayTooltip(day) }
               }
             }
           }
@@ -418,7 +343,7 @@ Panel {
               wired: model.claudeWired
               expanded: root.expandedClient === "claude"
               foreground: root.foreground
-              accent: Color.accent
+              accent: Commons.Color.accent
               fontFamily: root.fontFamily
               wiredNote: model.claudeWired
                 ? "Wired to " + model.baseUrl + " · restart Claude Code to pick it up"
@@ -471,7 +396,7 @@ Panel {
               wired: model.codexWired
               expanded: root.expandedClient === "codex"
               foreground: root.foreground
-              accent: Color.accent
+              accent: Commons.Color.accent
               fontFamily: root.fontFamily
               wiredNote: model.codexWired
                 ? "Wired to " + model.baseUrl + "/v1 · restart Codex to pick it up"
@@ -532,13 +457,8 @@ Panel {
                 fontFamily: root.fontFamily
                 fontSize: Style.font.bodySmall
                 onClicked: {
-                  // The service name is interpolated into a command string
-                  // that reaches a shell, so it is checked rather than
-                  // quoted: a valid systemd unit name contains no shell
-                  // metacharacters, and an invalid one has nothing to show.
-                  if (root.bar && model.serviceNameValid) {
-                    root.bar.run("omarchy-launch-tui journalctl --user -u " + model.service + " -f -n 100")
-                  }
+                  if (model.serviceNameValid)
+                    Quickshell.execDetached(["omarchy-launch-tui", "journalctl", "--user", "-u", model.service, "-f", "-n", "100"])
                   root.close()
                 }
               }
@@ -559,6 +479,7 @@ Panel {
             Text {
               visible: model.lastError !== ""
               width: parent.width
+              textFormat: Text.PlainText
               text: model.lastError
               color: root.urgent
               font.family: root.fontFamily

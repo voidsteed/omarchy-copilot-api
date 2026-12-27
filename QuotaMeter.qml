@@ -44,6 +44,7 @@ Column {
     Text {
       id: noteText
       anchors.verticalCenter: header.verticalCenter
+      textFormat: Text.PlainText
       text: root.unlimited ? "unlimited" : root.note
       color: root.dim
       font.family: root.fontFamily
@@ -63,13 +64,14 @@ Column {
       height: parent.height
       radius: parent.radius
       color: root.alarming ? root.urgent : root.foreground
-      Behavior on width { NumberAnimation { duration: 200 } }
+      Behavior on width { NumberAnimation { duration: Style.duration(200) } }
     }
   }
 
   Text {
     visible: root.detail !== ""
     width: parent.width
+    textFormat: Text.PlainText
     text: root.detail
     color: root.dim
     font.family: root.fontFamily

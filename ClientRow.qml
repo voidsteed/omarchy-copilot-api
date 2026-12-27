@@ -46,7 +46,7 @@ Column {
     borderSpec: Border.controlSpec(headerMouse.containsMouse ? "hover-cursor" : "normal",
                                    root.foreground, root.accent)
 
-    Behavior on color { ColorAnimation { duration: 100 } }
+    Behavior on color { ColorAnimation { duration: Style.duration(100) } }
 
     // Covers the label area only. The switch owns its own hit area, so a
     // click meant for the toggle never lands on the expander instead.
@@ -96,6 +96,7 @@ Column {
         Text {
           width: parent.width
           visible: root.subtitle !== ""
+          textFormat: Text.PlainText
           text: root.subtitle
           color: root.dim
           font.family: root.fontFamily
@@ -126,8 +127,8 @@ Column {
     height: root.expanded ? body.implicitHeight : 0
     opacity: root.expanded ? 1 : 0
 
-    Behavior on height { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-    Behavior on opacity { NumberAnimation { duration: 140 } }
+    Behavior on height { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+    Behavior on opacity { NumberAnimation { duration: Style.duration(140) } }
 
     Column {
       id: body
@@ -191,6 +192,7 @@ Column {
       Text {
         visible: root.wiredNote !== ""
         width: parent.width
+        textFormat: Text.PlainText
         text: root.wiredNote
         color: root.dim
         font.family: root.fontFamily

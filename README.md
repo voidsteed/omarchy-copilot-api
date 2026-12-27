@@ -6,27 +6,27 @@ Copilot gives you Claude and GPT models through your existing subscription, but 
 
 Sign in to GitHub, watch what you've spent, pick a model, and point either agent at Copilot — without leaving the desktop or editing a config file by hand.
 
-![The Copilot Proxy panel: quota meters, a seven-day request chart, and toggles for Claude Code and Codex CLI](preview.png)
+![The Copilot Proxy panel: quota meters and toggles for Claude Code and Codex CLI](preview.png)
 
 ## What it does
 
 One bar icon and one panel covering the whole lifecycle — the proxy, the login, the quota, and both clients.
 
 - **Service control** — installs a `systemd --user` unit and starts/stops/restarts it from a switch in the panel. The proxy survives shell restarts and comes back after a crash.
-- **In-panel GitHub sign-in** — shows the device code with Copy and Open-GitHub buttons, then polls until you approve. No terminal round-trip.
-- **Native usage** — every quota bucket Copilot reports, with a reset countdown; unlimited buckets render as a badge rather than an empty bar. Below them, a seven-day chart of what this proxy actually served, which is a different question from what GitHub metered and stays available when the quota call fails. The bar icon lights up at 90%.
-- **Per-client configuration** — each client expands to searchable model dropdowns fed by the proxy's live model list, filtered to the models that client can actually drive. Claude Code also gets an effort level (`low`–`max`) and an `ultracode` switch; Codex gets its own reasoning effort (`minimal`–`ultra`). Choices persist to `shell.json` and rewire a wired client immediately.
+- **GitHub sign-in** — one button opens a terminal for the device-code login. The proxy authenticates before it opens a port, so the first sign-in has to happen before the service can run; the panel notices the token on its next poll.
+- **Native usage** — every quota bucket Copilot reports, with a reset countdown; unlimited buckets render as a badge rather than an empty bar. The bar icon lights up at 90%.
+- **Per-client configuration** — search the live models and choose an effort level supported by the selected model. Codex uses models that advertise the Responses API when endpoint metadata is available. Choices persist to `shell.json` and apply immediately to the wired client.
 
-The panel shows one step at a time: install the service, start it, sign in, then choose a client. Each rung appears only once the one below it is done.
+The panel shows one step at a time: sign in, install the service, start it, then choose a client. Each rung appears only once the one below it is done.
 
 ## Requirements
 
-- Omarchy 4.0 or later (the Quickshell-based `omarchy-shell`)
+- Tested on Omarchy 4.6.3 with `copilot-proxy-api` 0.10.37
 - An active GitHub Copilot subscription
 - `copilot-proxy-api` — install with `npm i -g copilot-proxy-api`, or keep a source checkout (see below)
 - `jq` and `curl` (both ship with Omarchy)
 
-The plugin needs a `copilot-proxy-api` build that has the `/status` endpoint (added alongside this plugin) for the in-panel sign-in. Everything else works without it; on an older build, sign in with `copilot-proxy-api auth` in a terminal and the panel will pick up the result.
+If you run the proxy with `--api-key`, enter the same key under **Local API key**. The panel uses it for `/usage` and `/v1/models`, and writes it into the client's settings when wiring Claude Code or Codex.
 
 ## Install
 
@@ -55,30 +55,29 @@ Inside the panel:
 
 Click a client's name to expand its settings; click the switch to wire it. The two are independent, so you can inspect a client's models without wiring it, and change models on a wired one without unwiring first. Models come from the proxy's live list, so the dropdown shows what your plan actually offers.
 
-**Claude Code** merges an `env` block into `~/.claude/settings.json`, leaving your permissions, hooks, and other settings untouched:
+**Claude Code** merges provider settings into the active Claude Code account's `settings.json`, which defaults to `~/.claude/settings.json`.
 
 ```json
 {
   "env": {
     "ANTHROPIC_BASE_URL": "http://localhost:4141/",
     "ANTHROPIC_AUTH_TOKEN": "dummy",
-    "ANTHROPIC_MODEL": "claude-opus-5",
-    "ANTHROPIC_SMALL_FAST_MODEL": "claude-sonnet-5"
-  },
-  "effort": "max",
-  "ultracode": true
+    "ANTHROPIC_MODEL": "claude-sonnet-5.6[1m]",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-sonnet-5",
+    "CLAUDE_CODE_EFFORT_LEVEL": "max"
+  }
 }
 ```
 
-`effort` and `ultracode` are top-level Claude Code settings rather than env vars. Effort set to *default* omits the key entirely, which is not the same as pinning a level.
+Choose **Default** in the effort selector to let Claude Code choose the effort level.
 
-**Codex CLI** writes a marked region into `~/.codex/config.toml`, so anything you wrote outside it survives:
+**Codex CLI** writes marked regions into the active Codex account's `config.toml`, which defaults to `~/.codex/config.toml`.
 
 ```toml
 # >>> omarchy copilot-proxy >>>
-model = "gpt-5.5"
+model = "gpt-6.2-sol"
 model_provider = "copilot_proxy"
-model_reasoning_effort = "high"
+model_reasoning_effort = "max"
 # <<< omarchy copilot-proxy <<<
 
 # ... your own settings, untouched ...
@@ -105,13 +104,14 @@ Settings live in the bar entry in `~/.config/omarchy/shell.json`, editable from 
 |-----|---------|---------|
 | `port` | `4141` | Port the proxy listens on |
 | `service` | `copilot-proxy-api` | Name of the systemd user unit |
+| `apiKey` | `""` | Local API key, only if the proxy runs with `--api-key` |
 | `refreshIntervalSec` | `300` | How often to poll status and quota |
-| `claudeModel` | `claude-opus-5` | Written to `ANTHROPIC_MODEL` |
+| `claudeModel` | `claude-sonnet-5.6[1m]` | Written to `ANTHROPIC_MODEL`. `[1m]` selects the 1M context window. |
 | `claudeSmallModel` | `claude-sonnet-5` | Written to `ANTHROPIC_SMALL_FAST_MODEL` |
-| `claudeEffort` | `default` | `effort` in settings.json — `low`, `medium`, `high`, `xhigh`, `max`, or `default` to omit |
+| `claudeEffort` | `max` | `CLAUDE_CODE_EFFORT_LEVEL`, or `default` to let Claude Code choose |
 | `claudeUltracode` | `false` | `ultracode` in settings.json |
-| `codexModel` | `gpt-5.5` | Written as `model` in the Codex config |
-| `codexReasoningEffort` | `high` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra` |
+| `codexModel` | `gpt-6.2-sol` | Written as `model` in the Codex config |
+| `codexReasoningEffort` | `max` | Written as `model_reasoning_effort` in the Codex config |
 | `hideWhenStopped` | `false` | Hide the bar icon while the proxy is stopped |
 
 The model and effort settings are also editable from the panel, which writes them back here.
@@ -135,7 +135,7 @@ The path is resolved once, at `install-unit` time, and written into the systemd 
 Everything the panel does is also a command, useful for scripting or debugging:
 
 ```bash
-bin/omarchy-copilot-proxy status        # JSON: service, auth, quota, client wiring
+bin/omarchy-copilot-proxy status        # JSON: service, reachability, models, client wiring
 bin/omarchy-copilot-proxy install-unit  # write and enable the systemd unit
 bin/omarchy-copilot-proxy start|stop|restart|logs
 bin/omarchy-copilot-proxy auth          # blocking device-code login
@@ -145,7 +145,7 @@ bin/omarchy-copilot-proxy unset-claude | unset-codex
 bin/omarchy-copilot-proxy dashboard     # open the usage dashboard
 ```
 
-Add `--port`, `--service`, `--model`, `--small-model`, `--effort`, `--ultracode` / `--no-ultracode`, or `--reasoning-effort` to any of them.
+Add `--port`, `--service`, `--api-key`, `--model`, `--small-model`, `--effort`, `--ultracode` / `--no-ultracode`, or `--reasoning-effort` to any of them.
 
 The panel is also driveable over IPC:
 
@@ -161,7 +161,9 @@ omarchy-shell copilot-proxy useClaude
 
 **Service starts then fails** — check `journalctl --user -u copilot-proxy-api -n 50`, or click **Logs**. The usual cause is another proxy already holding the port; `ss -tlnp | grep 4141` will show it.
 
-**Sign-in button does nothing** — the device flow is hosted by the proxy, so it has to be running first. Start it, then sign in.
+**Sign-in button does nothing** — it opens a terminal, which needs the bar's launcher. If no terminal appears, run `copilot-proxy-api auth` yourself; the panel picks up the token on its next poll.
+
+**Quota and model dropdowns are empty while the proxy runs** — the proxy was started with `--api-key`. Put the same key in the `apiKey` setting.
 
 **Panel shows stale numbers** — press `r`, or lower `refreshIntervalSec`.
 
@@ -172,16 +174,16 @@ The plugin runs unsandboxed inside `omarchy-shell`, with your user's permissions
 - writes a systemd unit to `~/.config/systemd/user/`
 - reads and writes `~/.claude/settings.json` and `~/.codex/config.toml` (backing both up first)
 - talks to `localhost` on the configured port only
-- never handles your GitHub token — that stays in the proxy's own `~/.local/share/copilot-proxy-api/github_token`, mode 600
+- never handles your GitHub token — that stays in the proxy's own `~/.local/share/copilot-proxy-api/github_token`, mode 600. The plugin checks whether that file is non-empty, to know whether to offer sign-in, and never reads its contents.
 
-The `/status` endpoint it polls is deliberately outside the proxy's API-key gate, but exposes no tokens and no model access. Keep the proxy bound to localhost.
+The panel checks liveness at `/` and reads quota and model capabilities from `/usage` and `/v1/models`. It refreshes every five minutes by default. Keep the proxy bound to localhost.
 
 ### Treating the proxy as untrusted
 
-Everything the panel draws comes from the proxy over HTTP, and some of it ends up in files your agents load or in a URL your browser opens. The proxy is a separate program on a port, so its output is validated rather than trusted:
+Everything the panel draws comes from the proxy over HTTP, and some of it ends up in files your agents load. The proxy is a separate program on a port, so its output is validated rather than trusted:
 
 - **Model ids** must match `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` — no quotes, backslashes, whitespace, or newlines. They are checked when offered in the dropdown, when stored, before the helper is called, and again inside the helper; values written to `~/.codex/config.toml` are escaped as TOML strings on top of that. The shell validator pins `LC_ALL=C`, because under a UTF-8 collation `[A-Za-z]` is a collation range that also matches `é` and `Å`. Without all this, a model id containing a quote could close its TOML string and append configuration of its own — which the parse check afterwards would not catch, since injected TOML parses fine.
-- **The sign-in URL** is opened only when the whole string is exactly `https://github.com/login/device`, compared case-insensitively. Anything else falls back to that URL, so a `file://` path, a lookalike host, a redirector carrying the real URL in its query string, or a trailing-slash variant is never handed to `xdg-open`.
+- **The local API key** is held to printable ASCII with no whitespace, in both the panel and the helper. It is sent in an `authorization:` header, and a value carrying a CR or LF would not stay inside that header — it would end it and let the remainder be read as another. An invalid key is refused rather than trimmed into something acceptable.
 - **Effort levels** are closed sets, and **port** and **service name** are range- and charset-checked before either becomes part of a path or a unit file.
 
 ### Editing your Codex config
